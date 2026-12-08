@@ -1,4 +1,4 @@
-"""Se corre una sola vez en tu computadora para obtener el refresh token de Google (Drive + Gmail).
+"""Se corre una sola vez en tu computadora para obtener el refresh token de Google (Drive + Gmail + Hojas de cálculo para la bitácora).
 
 Uso:
     python obtener_token_google.py client_secret.json
@@ -11,7 +11,8 @@ import sys
 
 from google_auth_oauthlib.flow import InstalledAppFlow
 
-SCOPES = ["https://www.googleapis.com/auth/drive.file", "https://www.googleapis.com/auth/gmail.send"]
+SCOPES = ["https://www.googleapis.com/auth/drive.file", "https://www.googleapis.com/auth/gmail.send",
+          "https://www.googleapis.com/auth/spreadsheets"]
 
 if len(sys.argv) != 2:
     sys.exit(__doc__)
