@@ -38,3 +38,25 @@ services:
       # Llaves de Google, carpeta de Drive y correo del coordinador. Solo
       # lectura: la app nunca las modifica.
       - ./.streamlit/secrets.toml:/app/.streamlit/secrets.toml:ro
+
+  # Actualiza cada lunes la hoja "Estatus Mantenimiento <anio>" con la bitacora y
+  # los datos de aire.jalisco, y manda el resumen por correo (estatus_semanal.py).
+  # Usa la misma imagen y el mismo .env; no publica puertos. Su bitacora:
+  #   docker compose logs --tail 50 estatus
+  estatus:
+    image: formato-calibracion:local
+    pull_policy: never
+    container_name: formato-estatus
+    restart: unless-stopped
+    init: true
+    depends_on:
+      - formato
+    env_file: .env
+    environment:
+      TZ: America/Mexico_City
+    command: ["python", "estatus_semanal.py", "servicio"]
+    # La imagen revisa la salud de Streamlit; este contenedor no lo corre.
+    healthcheck:
+      disable: true
+    volumes:
+      - ./.streamlit/secrets.toml:/app/.streamlit/secrets.toml:ro
