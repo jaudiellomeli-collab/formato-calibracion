@@ -584,9 +584,12 @@ def actualizar_semaforos(hojas, libro, anio, simular=False):
     titulo, gid = _pestana(hojas, libro, f"bitacora{anio}")
     if not titulo:
         return {}
-    r = hojas.get(spreadsheetId=libro, ranges=[f"'{titulo}'!A1:L"], includeGridData=True,
-                  fields="sheets.data.rowData.values(formattedValue,userEnteredValue,userEnteredFormat.backgroundColor)").execute()
-    filas = r["sheets"][0]["data"][0].get("rowData", [])
+    r = hojas.get(spreadsheetId=libro, ranges=[f"'{titulo}'!A1:AA"], includeGridData=True,
+                  fields="sheets.data(columnMetadata.pixelSize,rowMetadata.pixelSize,rowData.values(formattedValue,userEnteredValue,userEnteredFormat.backgroundColor))").execute()
+    datos = r["sheets"][0]["data"][0]
+    filas = datos.get("rowData", [])
+    anchos = [m.get("pixelSize", 100) for m in datos.get("columnMetadata", [])]
+    altos = [m.get("pixelSize", 21) for m in datos.get("rowMetadata", [])]
     val = lambda f, j: (f.get("values", []) + [{}] * 12)[j]
     enc = next(i for i, f in enumerate(filas[:10]) if "fecha" in [norm(val(f, j).get("formattedValue")) for j in range(12)])
     cols = {norm(val(filas[enc], j).get("formattedValue")): j for j in range(12)}
@@ -616,6 +619,16 @@ def actualizar_semaforos(hojas, libro, anio, simular=False):
         if valor:
             campos = ",".join(["userEnteredValue"] * ("userEnteredValue" in valor) + ["userEnteredFormat.backgroundColor"] * ("userEnteredFormat" in valor))
             reqs.append(celda(gid, i, j_sem, valor, campos))
+        # renglones con la altura por omision (los que agrega la app o se capturan a mano): altura segun su texto
+        if i < len(altos) and altos[i] <= 21:
+            lineas = 1
+            for j, v in enumerate(f.get("values", [])):
+                t = str(v.get("formattedValue") or "")
+                if t.strip() and j < len(anchos):
+                    por_linea = max(1, int((anchos[j] - 8) / 7.0))
+                    lineas = max(lineas, sum(max(1, -(-len(p) // por_linea)) for p in t.splitlines() or [""]))
+            reqs.append({"updateDimensionProperties": {"range": {"sheetId": gid, "dimension": "ROWS", "startIndex": i, "endIndex": i + 1},
+                                                       "properties": {"pixelSize": max(24, 15 * lineas + 8)}, "fields": "pixelSize"}})
     if not simular:
         for k in range(0, len(reqs), 500):
             hojas.batchUpdate(spreadsheetId=libro, body={"requests": reqs[k:k + 500]}).execute()
