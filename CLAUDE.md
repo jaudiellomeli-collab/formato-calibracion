@@ -9,6 +9,7 @@ Aplicacion Streamlit para generar formatos de calibracion de equipos de monitore
 - `app.py`: interfaz Streamlit, logica de calculo, formularios y exportacion/integracion con Google APIs.
 - `requirements.txt`: dependencias Python.
 - `simaj.png`: logo usado por la interfaz.
+- `estatus_semanal.py`: actualizacion semanal de la hoja de estatus de mantenimiento (contenedor `estatus`).
 
 ## Desarrollo
 
