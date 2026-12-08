@@ -17,6 +17,7 @@ Uso:
   python estatus_semanal.py servicio                 # se queda corriendo (contenedor "estatus")
   python estatus_semanal.py foto                     # una foto de la pagina
   python estatus_semanal.py semanal [--simular] [--fecha AAAA-MM-DD]
+  python estatus_semanal.py conteos [--simular] [--anio AAAA]   # recalcula la fila de resumen de todos los meses
 """
 import datetime
 import io
@@ -300,7 +301,7 @@ class Hoja:
 
     def recargar(self):
         r = self.hojas.get(spreadsheetId=self.libro, ranges=[f"'{self.titulo}'!A1:AL"], includeGridData=True,
-                           fields="sheets.data.rowData.values(formattedValue,note,userEnteredFormat.backgroundColor)").execute()
+                           fields="sheets.data.rowData.values(formattedValue,note,userEnteredValue,userEnteredFormat.backgroundColor)").execute()
         filas = r["sheets"][0]["data"][0].get("rowData", [])
         self.c = {(i, j): v for i, f in enumerate(filas) for j, v in enumerate(f.get("values", []))}
         self.n_filas = len(filas)
@@ -525,11 +526,99 @@ def semanal(hoy=None, simular=False):
         return resumen
     for k in range(0, len(reqs), 400):
         hojas.batchUpdate(spreadsheetId=libro, body={"requests": reqs[k:k + 400]}).execute()
+    h.recargar()  # los conteos salen de los colores ya actualizados
+    creqs, resumen["conteos"] = conteos(h, fila_mes)
+    if creqs:
+        hojas.batchUpdate(spreadsheetId=libro, body={"requests": creqs}).execute()
     estado_todo[libro] = {"ultima": str(hoy), "resumen": resumen}
     escribir_json(drive, "estatus_estado.json", estado_todo, fid_estado)
     enviar_resumen(gmail, libro, h.gid, resumen)
     log("Estatus actualizado:", celdas_tocadas, "celdas,", n_lineas, "comentarios,", len(cambios), "cambios de color")
     return resumen
+
+
+def _letra(j):
+    s = ""
+    j += 1
+    while j:
+        j, r = divmod(j - 1, 26)
+        s = chr(65 + r) + s
+    return s
+
+
+def conteos(h, fila_titulo):
+    """Recalcula la fila "Equipos operando correctamente" del bloque a partir de los colores.
+    Sheets no puede contar por color con formulas, asi que los conteos se escriben como numero y los
+    porcentajes quedan como formula:
+      - por estacion: "Equipos Operando" = verdes + amarillos (operan y envian datos) en O3..PM2.5;
+        "Equipos que deberian operar" = celdas O3..PM2.5 con equipo que no estan en negro;
+      - analizadores: verdes en O3..PM2.5 y % = verdes / total que deberian operar;
+      - meteorologia: verdes en las columnas de sensores y % = verdes / "Meteorologia que deberia funcionar".
+    Devuelve (requests, resumen)."""
+    estaciones, _, _ = h.estructura(fila_titulo)
+    if not estaciones:
+        return [], {}
+    enc = fila_titulo + 1
+    cab = {norm(h.texto(enc, j)): j for j in range(0, 38) if h.texto(enc, j).strip()}
+    analiz = [cab[k] for k in ("o3", "nox", "so2", "co", "pm10", "pm25") if k in cab]
+    j_tint = cab.get("temperaturainterna")
+    j_anio = next((j for k, j in cab.items() if k.startswith("anodeactualizacion")), None)
+    meteo = list(range(j_tint, j_anio)) if j_tint is not None and j_anio else []
+    j_op, j_deb = cab.get("equiposoperando"), cab.get("equiposquedeberianoperar")
+    j_met = cab.get("meteorologiaquedeberiafuncionar")
+    filas = sorted(estaciones)
+    fila_res = next((i for i in range(filas[-1] + 1, filas[-1] + 4) if norm(h.texto(i, 1)).startswith("equiposoperando")), None)
+    if fila_res is None or not analiz:
+        return [], {}
+    tiene = lambda i, j: bool(h.texto(i, j).strip()) and h.color(i, j) != "negro"
+    reqs, verdes, deben, verdes_met = [], 0, 0, 0
+    for i in filas:
+        operando = sum(1 for j in analiz if tiene(i, j) and h.color(i, j) in ("verde", "amarillo"))
+        debe = sum(1 for j in analiz if tiene(i, j))
+        verdes += sum(1 for j in analiz if tiene(i, j) and h.color(i, j) == "verde")
+        deben += debe
+        v_met = sum(1 for j in meteo if h.color(i, j) == "verde")
+        try:
+            tope = int(float(h.texto(i, j_met))) if j_met is not None and h.texto(i, j_met).strip() else v_met
+        except ValueError:
+            tope = v_met
+        verdes_met += min(v_met, tope)
+        if j_op is not None:
+            reqs.append(celda(h.gid, i, j_op, {"userEnteredValue": {"numberValue": operando}}, "userEnteredValue"))
+        if j_deb is not None:
+            reqs.append(celda(h.gid, i, j_deb, {"userEnteredValue": {"numberValue": debe}}, "userEnteredValue"))
+    r1, rN, fr = filas[0] + 1, filas[-1] + 1, fila_res + 1
+    numero = {"numberFormat": {"type": "NUMBER", "pattern": "0"}}
+    porcentaje = {"numberFormat": {"type": "PERCENT", "pattern": "0.0%"}}
+    a0 = analiz[0]
+    reqs.append(celda(h.gid, fila_res, a0, {"userEnteredValue": {"numberValue": verdes}, "userEnteredFormat": numero},
+                      "userEnteredValue,userEnteredFormat.numberFormat"))
+    reqs.append(celda(h.gid, fila_res, a0 + 1, {"userEnteredValue": {"formulaValue": f"=IFERROR({_letra(a0)}{fr}/SUM({_letra(j_deb)}{r1}:{_letra(j_deb)}{rN}))" if j_deb is not None else f"=IFERROR({_letra(a0)}{fr}/{deben})"}, "userEnteredFormat": porcentaje},
+                      "userEnteredValue,userEnteredFormat.numberFormat"))
+    if len(meteo) > 1:
+        m0 = meteo[1]  # misma posicion que ya usaba la hoja (segunda columna de meteorologia)
+        den = f"SUM({_letra(j_met)}{r1}:{_letra(j_met)}{rN})" if j_met is not None else str(6 * len(filas))
+        reqs.append(celda(h.gid, fila_res, m0, {"userEnteredValue": {"numberValue": verdes_met}, "userEnteredFormat": numero},
+                          "userEnteredValue,userEnteredFormat.numberFormat"))
+        reqs.append(celda(h.gid, fila_res, m0 + 1, {"userEnteredValue": {"formulaValue": f"=IFERROR({_letra(m0)}{fr}/{den})"}, "userEnteredFormat": porcentaje},
+                          "userEnteredValue,userEnteredFormat.numberFormat"))
+    if j_op is not None and j_deb is not None:
+        for j in (j_op, j_deb):
+            reqs.append(celda(h.gid, fila_res, j, {"userEnteredValue": {"formulaValue": f"=SUM({_letra(j)}{r1}:{_letra(j)}{rN})"}, "userEnteredFormat": numero},
+                              "userEnteredValue,userEnteredFormat.numberFormat"))
+        # % de operacion: se reescribe la formula que ya exista (Operando/Deberian); si no hay, va debajo de "Deberian operar"
+        op, de = f"{_letra(j_op)}{fr}", f"{_letra(j_deb)}{fr}"
+        pos = [(i, j) for i in (fila_res, fila_res + 1) for j in range(j_deb, j_deb + 3)
+               if op in str(((h.c.get((i, j)) or {}).get("userEnteredValue") or {}).get("formulaValue", "")).replace("$", "")]
+        for i, j in pos or [(fila_res + 1, j_deb)]:
+            reqs.append(celda(h.gid, i, j, {"userEnteredValue": {"formulaValue": f"=IFERROR({op}/{de})"}, "userEnteredFormat": porcentaje},
+                              "userEnteredValue,userEnteredFormat.numberFormat"))
+        if not pos:
+            reqs.append(celda(h.gid, fila_res + 1, j_deb + 1, {"userEnteredValue": {"stringValue": "% Operación"}}, "userEnteredValue"))
+    reqs = [r for r in reqs if r]
+    operando_total = sum(1 for i in filas for j in analiz if tiene(i, j) and h.color(i, j) in ("verde", "amarillo"))
+    return reqs, {"verdes": verdes, "deben": deben, "pct_correctos": round(100 * verdes / deben, 1) if deben else 0,
+                  "operando": operando_total, "pct_operacion": round(100 * operando_total / deben, 1) if deben else 0, "meteo_verdes": verdes_met}
 
 
 def enviar_resumen(gmail, libro, gid, r):
@@ -540,6 +629,10 @@ def enviar_resumen(gmail, libro, gid, r):
     cuerpo = [f"Buen día,", "", f"Se actualizó la hoja «{r['pestana']}», bloque de {r['mes']}, con la bitácora del {r['desde']} al {r['hoy']} "
               "y los datos de la página aire.jalisco de la semana.", "",
               f"- Celdas con comentario nuevo: {r['celdas']}", f"- Comentarios agregados: {r['lineas']}", f"- Cambios de color: {len(r['cambios'])}", ""]
+    c = r.get("conteos") or {}
+    if c:
+        cuerpo += [f"Equipos operando correctamente (verde): {c['verdes']} de {c['deben']} ({c['pct_correctos']} %)",
+                   f"Equipos operando (verde y amarillo): {c['operando']} de {c['deben']} ({c['pct_operacion']} %)", ""]
     if r["cambios"]:
         cuerpo.append("Cambios de color:")
         cuerpo += [f"  • {est} {col}: {c0} → {c1} {razon}" for est, col, c0, c1, razon in r["cambios"]]
@@ -585,6 +678,22 @@ if __name__ == "__main__":
     accion = sys.argv[1] if len(sys.argv) > 1 else ""
     if accion == "servicio":
         servicio()
+    elif accion == "conteos":  # recalcula la fila de resumen de todos los bloques (--simular: solo muestra)
+        hojas_ = servicios()[0]
+        libro_ = cfg("bitacora_id")
+        titulos_ = [p["properties"]["title"] for p in hojas_.get(spreadsheetId=libro_, fields="sheets.properties.title").execute()["sheets"]]
+        anio_ = sys.argv[sys.argv.index("--anio") + 1] if "--anio" in sys.argv else str(ahora().year)
+        for t_ in [t for t in titulos_ if norm(t) == f"estatusmantenimiento{anio_}"]:
+            h_ = Hoja(hojas_, libro_, t_)
+            todos_ = []
+            for f_, m_ in h_.bloques():
+                rq_, info_ = conteos(h_, f_)
+                log(t_, MESES[m_], f"(renglón {f_ + 1}):", info_)
+                todos_ += rq_
+            if "--simular" not in sys.argv and todos_:
+                for k_ in range(0, len(todos_), 400):
+                    hojas_.batchUpdate(spreadsheetId=libro_, body={"requests": todos_[k_:k_ + 400]}).execute()
+                log(t_, "actualizada:", len(todos_), "celdas")
     elif accion == "foto":
         tomar_foto(servicios()[1])
     elif accion == "semanal":
