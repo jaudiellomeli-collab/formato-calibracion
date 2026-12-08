@@ -173,7 +173,7 @@ SCOPE_HOJAS = "https://www.googleapis.com/auth/spreadsheets"
 # Técnico, descripciones, clima y demás columnas se dejan para que las llene el personal.
 COLUMNAS_BITACORA = {"fecha": "fecha", "hora_ini": "horainicio", "hora_fin": "horafinal", "tipo": "tipodeevento",
                      "estacion": "estacion", "acudio": "seacudioaestacion", "equipo": "equipo",
-                     "temp_ext": "temperaturaexterna", "temp_int": "temperaturainterna"}
+                     "temp_ext": "temperaturaexterna", "temp_int": "temperaturainterna", "semaforo": "semaforo"}
 # Nombres de la app que cambian en las listas de la bitácora
 ESTACION_BITACORA = {"Pintas": "Las Pintas"}
 EQUIPO_BITACORA = {"Ozono (O3)": "O3", "Óxidos de Nitrógeno (NOx)": "NO2", "Monóxido de Carbono (CO)": "CO", "Dióxido de Azufre (SO2)": "SO2"}
@@ -190,8 +190,9 @@ def _serial_fecha(fecha):
 def _serial_hora(hora):
     return round((hora.hour * 60 + hora.minute) / 1440, 6)
 
-def registrar_bitacora(fecha, hora_ini, hora_fin, tipo_evento, estacion, acudio, equipo, temp_ext=None, temp_int=None):
-    """Agrega una fila a la bitácora. Devuelve (estado, mensaje): estado es 'ok', 'repetida', 'omitida' o 'error'."""
+def registrar_bitacora(fecha, hora_ini, hora_fin, tipo_evento, estacion, acudio, equipo, temp_ext=None, temp_int=None, semaforo="Verde"):
+    """Agrega una fila a la bitácora. Devuelve (estado, mensaje): estado es 'ok', 'repetida', 'omitida' o 'error'.
+    Semáforo: Verde si se trabajó en el equipo y todo cumple; Amarillo si queda en observación."""
     hoja_id = secreto("bitacora_id")
     if not hoja_id:
         return "omitida", "La bitácora no está configurada (falta BITACORA_ID)."
@@ -216,7 +217,8 @@ def registrar_bitacora(fecha, hora_ini, hora_fin, tipo_evento, estacion, acudio,
         valores = {"fecha": fecha.isoformat() if fecha else "", "hora_ini": hora_ini.strftime("%H:%M") if hora_ini else "",
                    "hora_fin": hora_fin.strftime("%H:%M") if hora_fin else "", "tipo": tipo_evento, "estacion": estacion,
                    "acudio": acudio, "equipo": equipo,
-                   "temp_ext": round(temp_ext, 1) if temp_ext is not None else "", "temp_int": round(temp_int, 1) if temp_int is not None else ""}
+                   "temp_ext": round(temp_ext, 1) if temp_ext is not None else "", "temp_int": round(temp_int, 1) if temp_int is not None else "",
+                   "semaforo": semaforo}
 
         def celda(fila, campo):
             i = columnas.get(campo)
@@ -2607,4 +2609,6 @@ with col_drive:
                     mostrar_bitacora(registrar_bitacora(
                         fecha_ref, hora_ini, hora_fin, ("Mantenimiento correctivo" if es_diagnostico else "Mantenimiento Externo" if es_externo else "Mantenimiento preventivo"), est_bit,
                         "No" if es_diagnostico else "Si", EQUIPO_BITACORA.get(gas_sel, pm_tipo),
-                        st.session_state.get("temp_ext_fin"), st.session_state.get("temp_int_fin")))
+                        st.session_state.get("temp_ext_fin"), st.session_state.get("temp_int_fin"),
+                        # Verde: se calibró o verificó y todo cumple; Amarillo: algo no cumple o es diagnóstico (queda en observación)
+                        semaforo="Amarillo" if es_diagnostico or any("NO CUMPLE" in str(v) for v in datos_resumen.values()) else "Verde"))
