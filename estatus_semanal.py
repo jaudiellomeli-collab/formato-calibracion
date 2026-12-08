@@ -9,7 +9,10 @@ Cada lunes (por omision a las 07:00, hora de Guadalajara):
        negro = sin equipo (no se toca); gris = funciona pero no sale en la pagina (no se toca).
   3. Pone la fecha de actualizacion. El primer lunes de cada mes crea el bloque del mes copiando el
      anterior; en enero crea la pestana del anio nuevo.
-  4. Manda un correo con el resumen al coordinador y a ESTATUS_CORREOS.
+  4. Llena el Semaforo vacio de la bitacora (falla = Rojo; trabajo en el equipo = Verde; en observacion o
+     pendiente = Amarillo), pinta cada celda segun su valor y escribe en "Resumen <anio>" la lista de eventos
+     amarillos y rojos del mes (las graficas del resumen salen del semaforo).
+  5. Manda un correo con el resumen al coordinador y a ESTATUS_CORREOS.
 Cada dia toma una "foto" de la pagina (solo guarda 48 h) para tener la semana completa.
 El estado y las fotos viven en Drive (carpeta "Estatus"), asi el contenedor no guarda nada.
 
@@ -17,6 +20,7 @@ Uso:
   python estatus_semanal.py servicio                 # se queda corriendo (contenedor "estatus")
   python estatus_semanal.py foto                     # una foto de la pagina
   python estatus_semanal.py semanal [--simular] [--fecha AAAA-MM-DD]
+  python estatus_semanal.py semaforo [--simular] [--anio AAAA]  # semaforo de toda la bitacora y textos del resumen
   python estatus_semanal.py conteos [--simular] [--anio AAAA]   # recalcula la fila de resumen de todos los meses
 """
 import datetime
@@ -520,6 +524,7 @@ def semanal(hoy=None, simular=False):
     resumen = {"hoy": str(hoy), "desde": str(desde), "pestana": titulo, "mes": MESES[hoy.month - 1], "fila": fila_mes + 1,
                "celdas": celdas_tocadas, "lineas": n_lineas, "cambios": cambios, "avisos": avisos, "simulado": simular}
     if simular:
+        resumen["semaforos"] = actualizar_semaforos(hojas, libro, hoy.year, simular=True)
         log("SIMULACIÓN (no se escribió nada):", json.dumps({k: v for k, v in resumen.items() if k != "cambios"}, ensure_ascii=False))
         for c in cambios:
             log("  ", c)
@@ -530,11 +535,136 @@ def semanal(hoy=None, simular=False):
     creqs, resumen["conteos"] = conteos(h, fila_mes)
     if creqs:
         hojas.batchUpdate(spreadsheetId=libro, body={"requests": creqs}).execute()
-    estado_todo[libro] = {"ultima": str(hoy), "resumen": resumen}
+    try:  # semaforo de la bitacora y pestana "Resumen <anio>" (sus graficas salen del semaforo)
+        resumen["semaforos"] = actualizar_semaforos(hojas, libro, hoy.year)
+        meses_resumen = sorted({hoy.month} | ({hoy.month - 1} if hoy.month > 1 and hoy.day <= 7 else set()))
+        resumen["resumen_meses"] = actualizar_resumen(hojas, libro, hoy.year, meses_resumen, estado)
+    except Exception as e:
+        avisos.append(f"No se pudo actualizar el semáforo o el resumen: {e}")
+    estado_todo[libro] = {**estado, "ultima": str(hoy), "resumen": resumen}
     escribir_json(drive, "estatus_estado.json", estado_todo, fid_estado)
     enviar_resumen(gmail, libro, h.gid, resumen)
     log("Estatus actualizado:", celdas_tocadas, "celdas,", n_lineas, "comentarios,", len(cambios), "cambios de color")
     return resumen
+
+
+# ---------------------------------------------------------------- semaforo de la bitacora y pestana de resumen
+SEMAFORO_RGB = {"Verde": (0.2, 0.8, 0.2), "Amarillo": (1, 1, 0), "Rojo": (1, 0, 0)}
+_OBSERVACION = (r"observaci|queda pendiente|pendiente|en espera|se monitorea|monitoreo|seguimiento|se deja en mantenimiento|"
+                r"intermiten|revisar|por confirmar|se programa")
+_FALLA = (r"no envi|no hay datos|sin datos|no se reciben|perdida de (datos|enlace|comunicacion)|se retira del canal|se quita (del|de) canal|"
+          r"se saca de|se deja fuera|se apaga|dan(o|ado)|falla|alarma|bandera|negativ|no funciona|no enciende|no responde|"
+          r"valores (altos|atipicos|erroneos)|invalid|invld|nodata|off ?scan|desconect")
+_RESUELTO = (r"se realiz|se reemplaz|reemplazo|calibraci|verificaci|ajust|limpieza|se limpi|reinici|se restablec|restablecid|se estabiliz|"
+             r"queda (funcionando|operando|en operacion)|quedando (funcionando|operando)|se ingres|se reingres|se corrig|se soluciona|"
+             r"solucionad|se repar|reparad|respaldo|llenado de forma|se instala|instalacion|se configur|mantenimiento preventivo|se cambi|"
+             r"se coloca|funciona correctamente|correcto funcionamiento|buen funcionamiento|datos consistentes")
+
+
+def semaforo_evento(tipo, descripcion):
+    """Regla del semaforo: en observacion o pendiente = Amarillo; falla sin trabajo que la resuelva = Rojo;
+    trabajo en el equipo (calibracion, verificacion, ajuste, mantenimiento, etc.) = Verde."""
+    sa = lambda t: "".join(c for c in unicodedata.normalize("NFD", str(t or "").lower()) if unicodedata.category(c) != "Mn")
+    t, d = sa(tipo), sa(descripcion)
+    if re.search(_OBSERVACION, d):
+        return "Amarillo"
+    if (t.startswith("falla") or re.search(_FALLA, d)) and not re.search(_RESUELTO, d):
+        return "Rojo"
+    return "Verde"
+
+
+def _pestana(hojas, libro, prefijo):
+    props = hojas.get(spreadsheetId=libro, fields="sheets.properties(sheetId,title)").execute()["sheets"]
+    return next(((p["properties"]["title"], p["properties"]["sheetId"]) for p in props if norm(p["properties"]["title"]) == prefijo), (None, None))
+
+
+def actualizar_semaforos(hojas, libro, anio, simular=False):
+    """Llena el Semaforo vacio de la bitacora del anio con la regla y pinta cada celda segun su valor.
+    No cambia los valores que ya escribio alguien (ni las formulas)."""
+    titulo, gid = _pestana(hojas, libro, f"bitacora{anio}")
+    if not titulo:
+        return {}
+    r = hojas.get(spreadsheetId=libro, ranges=[f"'{titulo}'!A1:L"], includeGridData=True,
+                  fields="sheets.data.rowData.values(formattedValue,userEnteredValue,userEnteredFormat.backgroundColor)").execute()
+    filas = r["sheets"][0]["data"][0].get("rowData", [])
+    val = lambda f, j: (f.get("values", []) + [{}] * 12)[j]
+    enc = next(i for i, f in enumerate(filas[:10]) if "fecha" in [norm(val(f, j).get("formattedValue")) for j in range(12)])
+    cols = {norm(val(filas[enc], j).get("formattedValue")): j for j in range(12)}
+    j_sem, j_fecha = cols.get("semaforo"), cols.get("fecha")
+    j_tipo = cols.get("tipodeevento", cols.get("tipodemantenimiento"))
+    j_desc = cols.get("descripciondeeventoyobservaciones")
+    if None in (j_sem, j_fecha, j_tipo, j_desc):
+        return {}
+    reqs, llenados, pintados = [], {"Verde": 0, "Amarillo": 0, "Rojo": 0}, 0
+    for i in range(enc + 1, len(filas)):
+        f = filas[i]
+        if not (val(f, j_fecha).get("formattedValue") or "").strip():
+            continue
+        c = val(f, j_sem)
+        actual = (c.get("formattedValue") or "").strip().capitalize()
+        valor = {}
+        if not actual and "formulaValue" not in (c.get("userEnteredValue") or {}):
+            actual = semaforo_evento(val(f, j_tipo).get("formattedValue"), val(f, j_desc).get("formattedValue"))
+            valor["userEnteredValue"] = {"stringValue": actual}
+            llenados[actual] += 1
+        if actual in SEMAFORO_RGB:
+            objetivo = dict(zip(("red", "green", "blue"), SEMAFORO_RGB[actual]))
+            bg = (c.get("userEnteredFormat") or {}).get("backgroundColor") or {}
+            if any(abs(bg.get(k, 0) - objetivo[k]) > 0.02 for k in objetivo):
+                valor["userEnteredFormat"] = {"backgroundColor": objetivo}
+                pintados += 1
+        if valor:
+            campos = ",".join(["userEnteredValue"] * ("userEnteredValue" in valor) + ["userEnteredFormat.backgroundColor"] * ("userEnteredFormat" in valor))
+            reqs.append(celda(gid, i, j_sem, valor, campos))
+    if not simular:
+        for k in range(0, len(reqs), 500):
+            hojas.batchUpdate(spreadsheetId=libro, body={"requests": reqs[k:k + 500]}).execute()
+    log(f"Semáforo {titulo}: llenados {llenados}, celdas pintadas {pintados}" + (" (simulación)" if simular else ""))
+    return {"llenados": llenados, "pintados": pintados}
+
+
+def actualizar_resumen(hojas, libro, anio, meses, estado):
+    """En "Resumen <anio>" escribe, junto a Amarillo y Rojo de cada mes, la lista "Estacion — descripcion" de esos eventos.
+    Solo escribe si la celda esta vacia o si tiene el texto que puso este script la vez anterior (estado["resumen_textos"])."""
+    titulo, gid = _pestana(hojas, libro, f"resumen{anio}")
+    b_titulo, _ = _pestana(hojas, libro, f"bitacora{anio}")
+    if not titulo or not b_titulo:
+        return []
+    tabla = hojas.values().get(spreadsheetId=libro, range=f"'{titulo}'!A1:E80").execute().get("values", [])
+    fila_mes = {norm(f[0]): i for i, f in enumerate(tabla) if f and norm(f[0]) in [norm(m) for m in MESES]}
+    bit = hojas.values().get(spreadsheetId=libro, range=f"'{b_titulo}'!A1:L", valueRenderOption="UNFORMATTED_VALUE",
+                             dateTimeRenderOption="SERIAL_NUMBER").execute().get("values", [])
+    enc = next(i for i, f in enumerate(bit[:10]) if "fecha" in [norm(x) for x in f])
+    cols = {norm(x): j for j, x in enumerate(bit[enc])}
+    j_f, j_s, j_e, j_d = cols["fecha"], cols["semaforo"], cols["estacion"], cols["descripciondeeventoyobservaciones"]
+    guardados = estado.setdefault("resumen_textos", {})
+    escritos = []
+    for mes in meses:
+        i = fila_mes.get(norm(MESES[mes - 1]))
+        if i is None:
+            continue
+        ini = (datetime.date(anio, mes, 1) - datetime.date(1899, 12, 30)).days
+        fin = ((datetime.date(anio + (mes == 12), mes % 12 + 1, 1)) - datetime.date(1899, 12, 30)).days
+        for desplazamiento, color in ((1, "Amarillo"), (2, "Rojo")):
+            lineas = []
+            for f in bit[enc + 1:]:
+                f = list(f) + [""] * 12
+                if isinstance(f[j_f], (int, float)) and ini <= f[j_f] < fin and str(f[j_s]).strip().capitalize() == color:
+                    descripcion = re.sub(r"\s+", " ", str(f[j_d])).strip()[:180]
+                    linea = f"{str(f[j_e]).strip()} — {descripcion}"
+                    if linea not in lineas:
+                        lineas.append(linea)
+            texto = "\n".join(lineas)
+            fila = i + desplazamiento
+            actual = (tabla[fila] + [""] * 5)[4] if fila < len(tabla) else ""
+            clave = f"{anio}-{mes}-{color}"
+            if texto and (not str(actual).strip() or str(actual) == guardados.get(clave)) and str(actual) != texto:
+                hojas.values().update(spreadsheetId=libro, range=f"'{titulo}'!E{fila + 1}", valueInputOption="RAW", body={"values": [[texto]]}).execute()
+                escritos.append(f"{MESES[mes - 1]} {color}")
+            if str(actual) == texto or not str(actual).strip() or str(actual) == guardados.get(clave):
+                guardados[clave] = texto
+    log(f"Resumen {titulo}: textos actualizados {escritos}")
+    return escritos
 
 
 def _letra(j):
@@ -633,6 +763,10 @@ def enviar_resumen(gmail, libro, gid, r):
     if c:
         cuerpo += [f"Equipos operando correctamente (verde): {c['verdes']} de {c['deben']} ({c['pct_correctos']} %)",
                    f"Equipos operando (verde y amarillo): {c['operando']} de {c['deben']} ({c['pct_operacion']} %)", ""]
+    sem = (r.get("semaforos") or {}).get("llenados") or {}
+    if any(sem.values()):
+        cuerpo += [f"Semáforo de la bitácora llenado en {sum(sem.values())} renglones nuevos: "
+                   f"{sem.get('Verde', 0)} verde, {sem.get('Amarillo', 0)} amarillo, {sem.get('Rojo', 0)} rojo.", ""]
     if r["cambios"]:
         cuerpo.append("Cambios de color:")
         cuerpo += [f"  • {est} {col}: {c0} → {c1} {razon}" for est, col, c0, c1, razon in r["cambios"]]
@@ -678,6 +812,16 @@ if __name__ == "__main__":
     accion = sys.argv[1] if len(sys.argv) > 1 else ""
     if accion == "servicio":
         servicio()
+    elif accion == "semaforo":  # semaforo de toda la bitacora del anio y textos del resumen de todos los meses
+        hojas_, drive_, _ = servicios()
+        libro_ = cfg("bitacora_id")
+        anio_ = int(sys.argv[sys.argv.index("--anio") + 1]) if "--anio" in sys.argv else ahora().year
+        actualizar_semaforos(hojas_, libro_, anio_, simular="--simular" in sys.argv)
+        if "--simular" not in sys.argv:
+            fid_, estado_todo_ = leer_json(drive_, "estatus_estado.json", {})
+            est_ = estado_todo_.setdefault(libro_, {})
+            actualizar_resumen(hojas_, libro_, anio_, list(range(1, 13)), est_)
+            escribir_json(drive_, "estatus_estado.json", estado_todo_, fid_)
     elif accion == "conteos":  # recalcula la fila de resumen de todos los bloques (--simular: solo muestra)
         hojas_ = servicios()[0]
         libro_ = cfg("bitacora_id")

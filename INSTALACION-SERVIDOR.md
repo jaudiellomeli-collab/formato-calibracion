@@ -186,6 +186,7 @@ El contenedor `formato-estatus` (servicio `estatus` del `docker-compose.yml`) se
 
 - cada día toma una foto de los datos de https://aire.jalisco.gob.mx (la página solo guarda 48 h);
 - cada lunes a las 07:00 actualiza la pestaña «Estatus Mantenimiento <año>» de la bitácora: comentarios «Jaudiel: …» con los eventos de la bitácora, colores según la nomenclatura (siempre con la razón) y la fecha de actualización. El primer lunes del mes crea el bloque del mes y en enero la pestaña del año;
+- llena el «Semáforo» vacío de la bitácora (falla = Rojo, trabajo en el equipo = Verde, en observación = Amarillo), lo pinta y actualiza la pestaña «Resumen <año>» (sus gráficas salen del semáforo);
 - manda el resumen a `CORREO_COORDINADOR` y a `ESTATUS_CORREOS`.
 
 Necesita en el `.env`: el `GOOGLE_REFRESH_TOKEN` con permiso de hojas de cálculo, `BITACORA_ID` y, opcional, `ESTATUS_CORREOS` y `ESTATUS_HORA`. Tras cambiar el `.env`: `docker compose up -d --force-recreate`.
