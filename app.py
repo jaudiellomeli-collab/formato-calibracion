@@ -11,6 +11,7 @@ import re
 import hashlib
 import hmac
 import time
+import unicodedata
 from PIL import Image, ImageOps
 import streamlit.components.v1 as components
 from email.message import EmailMessage
@@ -95,6 +96,9 @@ VARIABLES_SECRETOS = {
     "client_id": ("GOOGLE_CLIENT_ID", ("google_oauth", "client_id")),
     "client_secret": ("GOOGLE_CLIENT_SECRET", ("google_oauth", "client_secret")),
     "refresh_token": ("GOOGLE_REFRESH_TOKEN", ("google_oauth", "refresh_token")),
+    # opcionales: hoja de cálculo de la bitácora y, si no se llama "Bitácora...", el nombre de su pestaña
+    "bitacora_id": ("BITACORA_ID", ("bitacora_id",)),
+    "bitacora_hoja": ("BITACORA_HOJA", ("bitacora_hoja",)),
 }
 
 def _leer_env(ruta=".env"):
@@ -157,6 +161,101 @@ def enviar_correo(servicio, destinatario, asunto, cuerpo, adjuntos):
         mensaje.add_attachment(datos, maintype=tipo, subtype=subtipo, filename=nombre)
     crudo = base64.urlsafe_b64encode(mensaje.as_bytes()).decode()
     servicio.users().messages().send(userId="me", body={"raw": crudo}).execute()
+
+# ==========================================
+# BITÁCORA (Google Sheets): una fila por cada formato respaldado y enviado
+# ==========================================
+# El permiso de hojas de cálculo va aparte de SCOPES_GOOGLE: con un token anterior (solo Drive y Gmail) pedirlo
+# haría fallar también Drive y Gmail. Así, si falta autorizarlo, solo la bitácora queda pendiente.
+SCOPE_HOJAS = "https://www.googleapis.com/auth/spreadsheets"
+
+# Columnas de la bitácora que llena la app, buscadas por su encabezado (sin acentos, espacios ni signos).
+# Técnico, descripciones, clima y demás columnas se dejan para que las llene el personal.
+COLUMNAS_BITACORA = {"fecha": "fecha", "hora_ini": "horainicio", "hora_fin": "horafinal", "tipo": "tipodeevento",
+                     "estacion": "estacion", "acudio": "seacudioaestacion", "equipo": "equipo",
+                     "temp_ext": "temperaturaexterna", "temp_int": "temperaturainterna"}
+# Nombres de la app que cambian en las listas de la bitácora
+ESTACION_BITACORA = {"Pintas": "Las Pintas"}
+EQUIPO_BITACORA = {"Ozono (O3)": "O3", "Óxidos de Nitrógeno (NOx)": "NO2", "Monóxido de Carbono (CO)": "CO", "Dióxido de Azufre (SO2)": "SO2"}
+AIRE_BITACORA = {"Aire de mochila": "Aire Acondicionado Tipo Mochila", "Aire mini split": "Aire Acondicionado Tipo Minisplit"}
+
+def _encabezado_bitacora(texto):
+    texto = unicodedata.normalize("NFD", str(texto or "").lower())
+    return "".join(c for c in texto if c.isalpha() and unicodedata.category(c) != "Mn")
+
+def _serial_fecha(fecha):
+    """Fecha como número de serie de Sheets (días desde 1899-12-30), para comparar con las filas existentes."""
+    return (fecha - datetime.date(1899, 12, 30)).days
+
+def _serial_hora(hora):
+    return round((hora.hour * 60 + hora.minute) / 1440, 6)
+
+def registrar_bitacora(fecha, hora_ini, hora_fin, tipo_evento, estacion, acudio, equipo, temp_ext=None, temp_int=None):
+    """Agrega una fila a la bitácora. Devuelve (estado, mensaje): estado es 'ok', 'repetida', 'omitida' o 'error'."""
+    hoja_id = secreto("bitacora_id")
+    if not hoja_id:
+        return "omitida", "La bitácora no está configurada (falta BITACORA_ID)."
+    try:
+        cred = Credentials(None, refresh_token=secreto("refresh_token"), token_uri="https://oauth2.googleapis.com/token",
+                           client_id=secreto("client_id"), client_secret=secreto("client_secret"), scopes=SCOPES_GOOGLE + [SCOPE_HOJAS])
+        hojas = build("sheets", "v4", credentials=cred).spreadsheets()
+        pestañas = [p["properties"]["title"] for p in hojas.get(spreadsheetId=hoja_id, fields="sheets.properties.title").execute(num_retries=3)["sheets"]]
+        nombre_pestaña = secreto("bitacora_hoja") or next((t for t in pestañas if _encabezado_bitacora(t).startswith("bitacora")), None)
+        if nombre_pestaña not in pestañas:
+            return "error", f"No se encontró la pestaña de la bitácora ({nombre_pestaña or 'Bitácora'})."
+        rango = f"'{nombre_pestaña}'"
+        filas = hojas.values().get(spreadsheetId=hoja_id, range=f"{rango}!A1:AZ", valueRenderOption="UNFORMATTED_VALUE",
+                                   dateTimeRenderOption="SERIAL_NUMBER").execute(num_retries=3).get("values", [])
+        # renglón de encabezados: el primero (de los 10 primeros) que tiene "Fecha" y "Tipo de Evento"
+        fila_enc = next((i for i, f in enumerate(filas[:10]) if {"fecha", "tipodeevento"} <= {_encabezado_bitacora(c) for c in f}), None)
+        if fila_enc is None:
+            return "error", "No se encontraron los encabezados de la bitácora (Fecha, Tipo de Evento...)."
+        encabezados = [_encabezado_bitacora(c) for c in filas[fila_enc]]
+        columnas = {campo: encabezados.index(enc) for campo, enc in COLUMNAS_BITACORA.items() if enc in encabezados}
+        faltan_col = [enc for campo, enc in COLUMNAS_BITACORA.items() if campo not in columnas]
+        valores = {"fecha": fecha.isoformat() if fecha else "", "hora_ini": hora_ini.strftime("%H:%M") if hora_ini else "",
+                   "hora_fin": hora_fin.strftime("%H:%M") if hora_fin else "", "tipo": tipo_evento, "estacion": estacion,
+                   "acudio": acudio, "equipo": equipo,
+                   "temp_ext": round(temp_ext, 1) if temp_ext is not None else "", "temp_int": round(temp_int, 1) if temp_int is not None else ""}
+
+        def celda(fila, campo):
+            i = columnas.get(campo)
+            return fila[i] if i is not None and i < len(fila) else ""
+
+        # mismo formato enviado otra vez (misma fecha, hora de inicio, tipo, estación y equipo): no se repite la fila
+        clave = (_serial_fecha(fecha) if fecha else "", _serial_hora(hora_ini) if hora_ini else "", tipo_evento, estacion, equipo)
+        datos = filas[fila_enc + 1:]
+        for f in datos:
+            hora_f = celda(f, "hora_ini")
+            if (celda(f, "fecha"), round(hora_f, 6) if isinstance(hora_f, (int, float)) else hora_f,
+                    celda(f, "tipo"), celda(f, "estacion"), celda(f, "equipo")) == clave:
+                return "repetida", "Este formato ya estaba registrado en la bitácora; no se agregó otra fila."
+        # siguiente renglón después del último con fecha (las demás columnas pueden traer fórmulas o listas ya preparadas)
+        ultimo = max((fila_enc + 1 + i for i, f in enumerate(datos) if str(celda(f, "fecha")).strip()), default=fila_enc)
+        renglon = ultimo + 2  # índice de lista -> número de renglón de Sheets
+        cambios = [{"range": f"{rango}!{_letra_columna(i)}{renglon}", "values": [[valores[c]]]} for c, i in columnas.items()]
+        hojas.values().batchUpdate(spreadsheetId=hoja_id, body={"valueInputOption": "USER_ENTERED", "data": cambios}).execute(num_retries=3)
+        aviso = f" (no se encontraron las columnas: {', '.join(faltan_col)})" if faltan_col else ""
+        return "ok", f"Registrado en la bitácora, pestaña «{nombre_pestaña}», renglón {renglon}{aviso}."
+    except Exception as e:
+        texto = str(e)
+        if "invalid_scope" in texto or "insufficient" in texto.lower() or "ACCESS_TOKEN_SCOPE_INSUFFICIENT" in texto:
+            return "error", "Falta autorizar el permiso de hojas de cálculo: vuelve a generar el token con obtener_token_google.py."
+        if "has not been used" in texto or "SERVICE_DISABLED" in texto:
+            return "error", "La API de Google Sheets no está habilitada en el proyecto de Google Cloud."
+        return "error", f"No se pudo registrar en la bitácora: {error_google(e)}"
+
+def _letra_columna(indice):
+    letras = ""
+    indice += 1
+    while indice:
+        indice, resto = divmod(indice - 1, 26)
+        letras = chr(65 + resto) + letras
+    return letras
+
+def mostrar_bitacora(resultado):
+    estado, mensaje = resultado
+    {"ok": st.success, "repetida": st.info, "omitida": st.info}.get(estado, st.warning)(("📒 " if estado == "ok" else "⚠️ ") + mensaje)
 
 def _segmento_archivo(texto, vacio):
     """Parte del nombre sin caracteres no válidos en Windows, Drive o adjuntos de correo."""
@@ -473,6 +572,13 @@ CARPETA_ASISTENTE = "Asistente"
 ARCHIVO_CONOCIMIENTO = "conocimiento.json"  # lo que la coordinación agrega, edita o elimina de la base del asistente
 ARCHIVO_PENDIENTES = "preguntas_pendientes.json"  # preguntas que el asistente no supo responder
 CARPETAS_NO_REPORTES = {CARPETA_BORRADORES, CARPETA_ASISTENTE}
+# Los reportes se separan por tipo de trabajo: <raíz>/Mantenimiento Externo <año>/<Estación>/<Equipo>,
+# <raíz>/SIMAJ/<Estación>/<Equipo> (calibraciones, limpieza y aire acondicionado) y <raíz>/Diagnósticos/<Equipo>.
+CARPETA_SIMAJ = "SIMAJ"
+CARPETA_DIAGNOSTICOS = "Diagnósticos"
+
+def carpeta_externo(año):
+    return f"Mantenimiento Externo {año}"
 
 def leer_json_drive(servicio, nombre, vacio):
     """(id, contenido) de un JSON de la carpeta Asistente; (None, vacio) si todavía no existe."""
@@ -570,7 +676,7 @@ else:
 
 @st.cache_data(ttl=300, show_spinner="Buscando reportes en Drive...")
 def listar_reportes(raiz):
-    """Reportes guardados por la app: <raíz>/<Estación o Diagnósticos>/<Equipo>/archivo."""
+    """Reportes guardados por la app en cualquier subcarpeta: <raíz>/[Tipo]/<Estación o Diagnósticos>/<Equipo>/archivo."""
     servicio = build("drive", "v3", credentials=credenciales_google())
 
     def hijos(padre):
@@ -584,17 +690,19 @@ def listar_reportes(raiz):
                 return salida
 
     reportes = []
-    for c1 in hijos(raiz):
-        if c1["mimeType"] != TIPO_CARPETA or c1["name"] in CARPETAS_NO_REPORTES:
-            continue
-        for c2 in hijos(c1["id"]):
-            if c2["mimeType"] != TIPO_CARPETA:
-                continue
-            for f in hijos(c2["id"]):
-                if f["mimeType"] != TIPO_CARPETA:
-                    reportes.append({"Fecha": f["name"][:10].replace(".", "-") if re.match(r"^\d{4}\.\d{2}\.\d{2}", f["name"]) else "",
-                                     "Estación / carpeta": c1["name"], "Equipo": c2["name"], "Archivo": f["name"],
-                                     "Abrir": f.get("webViewLink", ""), "id": f["id"]})
+
+    def recorrer(carpeta_id, ruta):
+        for f in hijos(carpeta_id):
+            if f["mimeType"] == TIPO_CARPETA:
+                if ruta or f["name"] not in CARPETAS_NO_REPORTES:
+                    recorrer(f["id"], ruta + [f["name"]])
+            elif len(ruta) >= 2:  # los archivos sueltos en la raíz o en una carpeta de primer nivel no son reportes
+                tipo = ruta[0] if len(ruta) >= 3 else (CARPETA_DIAGNOSTICOS if ruta[0] == CARPETA_DIAGNOSTICOS else "Sin clasificar")
+                reportes.append({"Fecha": f["name"][:10].replace(".", "-") if re.match(r"^\d{4}\.\d{2}\.\d{2}", f["name"]) else "",
+                                 "Tipo": tipo, "Estación / carpeta": ruta[-2], "Equipo": ruta[-1], "Archivo": f["name"],
+                                 "Abrir": f.get("webViewLink", ""), "id": f["id"]})
+
+    recorrer(raiz, [])
     return sorted(reportes, key=lambda r: (r["Fecha"], r["Archivo"]), reverse=True)
 
 def descargar_archivo_drive(archivo_id):
@@ -616,13 +724,15 @@ def panel_coordinacion():
         except Exception as e:
             st.error(f"No se pudo leer Drive: {error_google(e)}")
             reportes = []
-        c1, c2, c3 = st.columns(3)
-        carpetas = ["Todas"] + sorted({r["Estación / carpeta"] for r in reportes})
+        c0, c1, c2, c3 = st.columns(4)
+        f_tipo = c0.selectbox("Tipo", ["Todos"] + sorted({r["Tipo"] for r in reportes}), key="_coord_f_tipo")
+        de_tipo = [r for r in reportes if f_tipo in ("Todos", r["Tipo"])]
+        carpetas = ["Todas"] + sorted({r["Estación / carpeta"] for r in de_tipo})
         f_carpeta = c1.selectbox("Estación / carpeta", carpetas, key="_coord_f_carpeta")
-        equipos_h = ["Todos"] + sorted({r["Equipo"] for r in reportes if f_carpeta in ("Todas", r["Estación / carpeta"])})
+        equipos_h = ["Todos"] + sorted({r["Equipo"] for r in de_tipo if f_carpeta in ("Todas", r["Estación / carpeta"])})
         f_equipo = c2.selectbox("Equipo", equipos_h, key="_coord_f_equipo")
         f_texto = c3.text_input("Buscar en el nombre (N/S, fecha, PROV...)", key="_coord_f_texto")
-        filtrados = [r for r in reportes if f_carpeta in ("Todas", r["Estación / carpeta"]) and f_equipo in ("Todos", r["Equipo"])
+        filtrados = [r for r in de_tipo if f_carpeta in ("Todas", r["Estación / carpeta"]) and f_equipo in ("Todos", r["Equipo"])
                      and asistente.normalizar(f_texto) in asistente.normalizar(r["Archivo"])]
         st.caption(f"{len(filtrados)} de {len(reportes)} reportes guardados por la app.")
         if filtrados:
@@ -1229,7 +1339,7 @@ def formato_estacion():
     est_cod = ABREV_ESTACION.get(estacion, "XXX")
     partes = [fecha.strftime("%Y.%m.%d"), codigo, est_cod] + ([_segmento_archivo(num_serie, "SIN-NS")] if es_aire else []) + ["SIMAJ"]
     nombre_archivo = "_".join(partes) + ".pdf"
-    carpeta = [estacion, "Aire_acondicionado" if es_aire else "Limpieza_estacion"]
+    carpeta = [CARPETA_SIMAJ, estacion, "Aire_acondicionado" if es_aire else "Limpieza_estacion"]
     que = "el reporte de mantenimiento preventivo de aire acondicionado" if es_aire else "el reporte de limpieza"
     orden = [S_AA_DAT, S_AA_LIM, S_AA_VER, S_AA_PAR, S_EV, S_OBF] if es_aire else [S_LE_DAT, S_LE_ACT, S_EV, S_OBF]
     secciones = [(s, pdf_secciones[s]) for s in orden if s in pdf_secciones]
@@ -1267,6 +1377,11 @@ def formato_estacion():
                 st.success("✅ Correo enviado al coordinador.")
             except Exception as e:
                 st.error(f"❌ No se pudo enviar el correo: {error_google(e)}")
+        if enlace:  # solo lo que quedó respaldado en Drive se registra en la bitácora
+            with st.spinner("Registrando en la bitácora..."):
+                equipo_bit = AIRE_BITACORA.get(tipo_aa, "Otros (Especifique)") if es_aire else "Caseta"
+                mostrar_bitacora(registrar_bitacora(fecha, hora_ini, hora_fin, "Mantenimiento preventivo", ESTACION_BITACORA.get(estacion, estacion),
+                                                    "Si", equipo_bit, *((st.session_state.get("aa_p_text"), st.session_state.get("aa_p_temp")) if es_aire else ())))
 
 if es_formato_estacion:
     formato_estacion()
@@ -2458,8 +2573,10 @@ with col_drive:
             with mensajes, st.spinner("Subiendo el reporte a Google Drive..."):
                 try:
                     servicio_drive = build("drive", "v3", credentials=credenciales_google())
-                    # cada reporte va a su carpeta Estación/Equipo dentro de la carpeta principal
-                    ruta_drive = ["Diagnósticos", codigo_equipo()] if es_diagnostico else [estacion_sel, codigo_equipo()]
+                    # Mantenimiento Externo <año>/Estación/Equipo, SIMAJ/Estación/Equipo o Diagnósticos/Equipo
+                    if es_diagnostico: ruta_drive = [CARPETA_DIAGNOSTICOS, codigo_equipo()]
+                    elif es_externo: ruta_drive = [carpeta_externo(año_f), estacion_sel, codigo_equipo()]
+                    else: ruta_drive = [CARPETA_SIMAJ, estacion_sel, codigo_equipo()]
                     carpeta_reporte = carpeta_drive(servicio_drive, secreto("drive_carpeta_id"), ruta_drive)
                     pdf_subido = subir_a_drive(servicio_drive, nombre_del_pdf, pdf_bytes, "application/pdf", carpeta_reporte)
                     enlace = pdf_subido.get("webViewLink", "")
@@ -2483,3 +2600,11 @@ with col_drive:
                     st.success("✅ Correo enviado al coordinador.")
                 except Exception as e:
                     st.error(f"❌ No se pudo enviar el correo: {error_google(e)}")
+            if enlace:  # solo lo que quedó respaldado en Drive se registra en la bitácora
+                with mensajes, st.spinner("Registrando en la bitácora..."):
+                    est_origen = st.session_state.get("dx_est_origen") if es_diagnostico else estacion_sel
+                    est_bit = "" if est_origen in (None, "No aplica") else ESTACION_BITACORA.get(est_origen, est_origen)
+                    mostrar_bitacora(registrar_bitacora(
+                        fecha_ref, hora_ini, hora_fin, ("Mantenimiento correctivo" if es_diagnostico else "Mantenimiento Externo" if es_externo else "Mantenimiento preventivo"), est_bit,
+                        "No" if es_diagnostico else "Si", EQUIPO_BITACORA.get(gas_sel, pm_tipo),
+                        st.session_state.get("temp_ext_fin"), st.session_state.get("temp_int_fin")))
