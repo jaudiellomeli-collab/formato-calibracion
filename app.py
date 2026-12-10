@@ -1960,28 +1960,113 @@ if es_particulas:
                 st.number_input("Mass Coefficient Inicial", format="%.4f", value=None, key="cm_mass_ini", placeholder="Valor actual del equipo",
                                 help="Es propio de cada equipo: captúralo de la pantalla del monitor o de su registro anterior.")
 
+            # Thermo 5014i (manual, cap. 4 "Mass Calibration" / "Auto Mass Coefficient", pags. 4-9 a 4-12):
+            # 1) se captura el valor del foil SPAN (ug, del certificado); 2) con el foil NULL el equipo promedia ~270 s
+            # el conteo beta (1/s); 3) con el foil SPAN promedia otra vez; 4) el equipo calcula el Mass Coef nuevo y la
+            # diferencia contra el anterior; se acepta o se rechaza. Relacion del equipo:
+            #     masa (ug) = Mass Coef x ln(Beta null / Beta span)  ->  Mass Coef = Foil Value / ln(Beta null / Beta span)
+            # Ejemplo del manual: 1328 / ln(12022 / 9911) = 6878.7; contra 7000 -> -1.7 %.
+            # Exactitud de masa del manual (Tabla 1-1): +-5 % con foils trazables a NIST.
+            TOL_MASA = 5.0
             st.markdown("---")
-            c1, c2, c3 = st.columns(3)
-            with c1: st.write("**Lectura**")
-            with c2: st.write("**Foil Value Span (Ideal)**")
-            with c3: st.write("**Beta Average (Lectura del equipo)**")
+            st.caption("Procedimiento del manual: Service > Mass Calibration > Mass Coefficient > Auto. Captura el valor del foil "
+                       "SPAN, inserta el foil NULL (espera ~270 s), luego el foil SPAN (~270 s) y anota los Beta Avg y el Mass Coef nuevo.")
+            pesos_f = [1.4, 1.1, 1.3]
+            c1, c2, c3 = st.columns(pesos_f)
+            with c1: st.write("**Paso**")
+            with c2: st.write("**Valor de referencia**")
+            with c3: st.write("**Lectura del equipo**")
 
-            c1, c2, c3 = st.columns(3)
-            with c1: st.write("Calibración Cero")
+            c1, c2, c3 = st.columns(pesos_f)
+            with c1: st.write("Foil Value (foil SPAN, µg)")
+            with c2: st.number_input("Foil Value (µg)", format="%.1f", value=None, min_value=0.0, key="cm_span_ideal", label_visibility="collapsed",
+                                     placeholder="Del certificado",
+                                     help="Masa certificada del foil SPAN en µg (p. ej. 1328). Se toma del certificado del juego de foils.")
+            with c3: st.write("Se captura en el equipo")
+
+            c1, c2, c3 = st.columns(pesos_f)
+            with c1: st.write("Beta Avg con foil NULL (1/s)")
             with c2: st.write("N/A")
-            with c3: st.number_input("Beta Cero", format="%.4f", value=None, key="cm_beta_cero", label_visibility="collapsed")
+            with c3: st.number_input("Beta Avg NULL", format="%.0f", value=None, min_value=0.0, key="cm_beta_cero", label_visibility="collapsed",
+                                     help="Beta Avg que muestra el equipo al terminar el cero con el foil NULL (p. ej. 12022).")
 
-            c1, c2, c3 = st.columns(3)
-            with c1: st.write("Calibración Span")
-            with c2: st.number_input("Span Ideal", format="%.4f", value=1000.0, key="cm_span_ideal", label_visibility="collapsed")
-            with c3: st.number_input("Beta Span", format="%.4f", value=None, key="cm_beta_span", label_visibility="collapsed")
+            c1, c2, c3 = st.columns(pesos_f)
+            with c1: st.write("Beta Avg con foil SPAN (1/s)")
+            with c2: st.write("Menor que el NULL")
+            with c3: st.number_input("Beta Avg SPAN", format="%.0f", value=None, min_value=0.0, key="cm_beta_span", label_visibility="collapsed",
+                                     help="Beta Avg que muestra el equipo al terminar con el foil SPAN (p. ej. 9911).")
+
+            c1, c2, c3 = st.columns(pesos_f)
+            with c1: st.write("Mass Coef nuevo (pantalla)")
+            with c2: st.write("Se calcula abajo")
+            with c3: st.number_input("Mass Coef nuevo", format="%.1f", value=None, min_value=0.0, key="cm_mass_fin", label_visibility="collapsed",
+                                     help="MASS COEF que muestra el equipo al terminar el span (p. ej. 6878.7).")
+            st.radio("¿Se aceptó el Mass Coef nuevo en el equipo?", ["Sí", "No (se conservó el anterior)"], index=None, horizontal=True, key="cm_acepta")
+
+            foil = st.session_state.get("cm_span_ideal"); b_null = st.session_state.get("cm_beta_cero")
+            b_span = st.session_state.get("cm_beta_span"); coef_ini = st.session_state.get("cm_mass_ini")
+            coef_fin = st.session_state.get("cm_mass_fin")
+            coef_calc = masa_inicial = err_inicial = dif_coef = dif_equipo = orden_ok = None
+            if b_null and b_span:
+                orden_ok = b_span < b_null
+                if orden_ok:
+                    ln_ratio = float(np.log(b_null / b_span))
+                    if foil: coef_calc = foil / ln_ratio
+                    if coef_ini and foil:
+                        masa_inicial = coef_ini * ln_ratio                 # lo que medía el equipo antes de calibrar
+                        err_inicial = (masa_inicial - foil) / foil * 100
+            if coef_ini and coef_fin:
+                dif_coef = (coef_fin - coef_ini) / coef_ini * 100          # "difference" que muestra el equipo
+            if coef_calc and coef_fin:
+                dif_equipo = (coef_fin - coef_calc) / coef_calc * 100
+
+            st.markdown("##### Resultados")
+            def _res_fila(titulo, valor, criterio, ok):
+                c1, c2, c3 = st.columns(pesos_f)
+                with c1: st.write(titulo)
+                with c2: st.write(criterio)
+                with c3:
+                    if valor is None: st.write("-")
+                    elif ok is None: st.write(valor)
+                    elif ok: st.success(f"{valor} — Cumple ✅")
+                    else: st.error(f"{valor} — NO CUMPLE ❌")
+            if orden_ok is False:
+                st.error("El Beta Avg con foil SPAN debe ser MENOR que con el foil NULL (el foil span atenúa más). Revisa que no estén invertidos.")
+            ok_ini = abs(err_inicial) <= TOL_MASA if err_inicial is not None else None
+            ok_dif = abs(dif_coef) <= TOL_MASA if dif_coef is not None else None
+            ok_eq = abs(dif_equipo) <= 0.5 if dif_equipo is not None else None
+            _res_fila("Mass Coef calculado", f"{coef_calc:.1f}" if coef_calc else None, "Foil / ln(NULL/SPAN)", None)
+            _res_fila("Coincidencia con el equipo", f"{dif_equipo:+.2f}%" if dif_equipo is not None else None, "±0.5 %", ok_eq)
+            _res_fila("Masa medida con coef. inicial (µg)", f"{masa_inicial:.1f}" if masa_inicial else None, "Coef. inicial × ln(NULL/SPAN)", None)
+            _res_fila("Error de masa inicial (as found)", f"{err_inicial:+.2f}%" if err_inicial is not None else None, f"±{TOL_MASA:g} %", ok_ini)
+            _res_fila("Diferencia Mass Coef (nuevo vs inicial)", f"{dif_coef:+.2f}%" if dif_coef is not None else None, f"±{TOL_MASA:g} %", ok_dif)
+            if ok_eq is False:
+                st.warning("El Mass Coef del equipo no coincide con el calculado: revisa el Foil Value capturado y los Beta Avg.")
+            if ok_dif is False:
+                st.warning("La diferencia es mayor a ±5 %: revisa que el foil no esté dañado o sucio, que el calentador esté apagado y "
+                           "la temperatura estable (nota del manual, pág. 4-9) y repite la calibración antes de aceptar.")
 
             for etiqueta, k in [("Equipo de calibración (foils)", "cm_eq"), ("Reference No. / Certificado", "cm_ref"),
                                 ("Fecha de certificación de foils", "cm_fecha"), ("Mass Coefficient inicial", "cm_mass_ini")]:
                 kv(S_MAS, etiqueta, st.session_state.get(k))
-            enc_masas = ["Lectura", "Foil Value Span (Ideal)", "Beta Average (Lectura del equipo)"]
-            tabla_pdf(S_MAS, "", enc_masas, ["Calibración Cero", "N/A", Caja(st.session_state.get("cm_beta_cero"))])
-            tabla_pdf(S_MAS, "", enc_masas, ["Calibración Span", Caja(st.session_state.get("cm_span_ideal")), Caja(st.session_state.get("cm_beta_span"))])
+            enc_masas = ["Paso", "Valor de referencia", "Lectura del equipo"]
+            def _f(v, d=1): return f"{v:.{d}f}" if v is not None else None
+            def _al(v, ok): return Alerta(f"{v} - " + ("Cumple" if ok else "NO CUMPLE"), ok) if v is not None and ok is not None else ""
+            tabla_pdf(S_MAS, "", enc_masas, ["Foil Value (foil SPAN, µg)", Caja(_f(foil)), "Capturado en el equipo"], pesos_f)
+            tabla_pdf(S_MAS, "", enc_masas, ["Beta Avg con foil NULL (1/s)", "N/A", Caja(_f(b_null, 0))], pesos_f)
+            tabla_pdf(S_MAS, "", enc_masas, ["Beta Avg con foil SPAN (1/s)", "Menor que el NULL", Caja(_f(b_span, 0))], pesos_f)
+            tabla_pdf(S_MAS, "", enc_masas, ["Mass Coef nuevo (calculado / equipo)", Caja(_f(coef_calc)), Caja(_f(coef_fin))], pesos_f)
+            tabla_pdf(S_MAS, "", enc_masas, [Neg("Error de masa inicial (as found)"), f"±{TOL_MASA:g} %",
+                                             _al(f"{err_inicial:+.2f}%" if err_inicial is not None else None, ok_ini)], pesos_f)
+            tabla_pdf(S_MAS, "", enc_masas, [Neg("Diferencia Mass Coef (nuevo vs inicial)"), f"±{TOL_MASA:g} %",
+                                             _al(f"{dif_coef:+.2f}%" if dif_coef is not None else None, ok_dif)], pesos_f)
+            kv(S_MAS, "¿Se aceptó el Mass Coef nuevo?", st.session_state.get("cm_acepta"))
+            nota_pdf(S_MAS, "Manual Thermo 5014i, cap. 4 (Auto Mass Coefficient): Mass Coef = Foil Value / ln(Beta NULL / Beta SPAN). "
+                            "Error inicial = (Coef. inicial x ln(NULL/SPAN) - Foil Value) / Foil Value x 100. "
+                            "Diferencia = (Coef. nuevo - Coef. inicial) / Coef. inicial x 100. Criterio: ±5 % (exactitud de masa con foils NIST).")
+            if err_inicial is not None or dif_coef is not None:
+                datos_resumen["Calibración de masas (foils)"] = (
+                    "Cumple" if all(o is not False for o in (ok_ini, ok_dif, ok_eq, orden_ok)) else "NO CUMPLE")
 
         if con_fotos:
             st.divider()
