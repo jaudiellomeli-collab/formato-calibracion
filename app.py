@@ -815,14 +815,74 @@ if st.session_state.get("_coord_ok") and st.session_state.get("_coord_panel"):
 # ==========================================
 # BASES DE DATOS DE EQUIPOS Y SERIES
 # ==========================================
-equipos_o3 = {"Pintas": "24-0305", "Santa Fe": "24-0307", "Miravalle": "24-0302", "Centro": "23-1564", "Country": "23-2319", "Atemajac": "24-0385", "Oblatos": "24-0766", "Santa Margarita": "24-0387", "Vallarta": "24-0388", "Loma Dorada": "24-0941", "Águilas": "24-0768", "Santa Anita": "24-0333", "Tlaquepaque": "24-0948"}
-equipos_nox = {"Pintas": "24-0179", "Santa Fe": "24-0579", "Miravalle": "24-0587", "Centro": "24-0595", "Country": "23-2360", "Atemajac": "24-0705", "Oblatos": "24-0710", "Santa Margarita": "24-0570", "Vallarta": "24-0592", "Loma Dorada": "24-0709", "Águilas": "24-0594", "Santa Anita": "24-0182", "Tlaquepaque": "24-0700"}
-equipos_co = {"Pintas": "24-1119", "Santa Fe": "24-1120", "Miravalle": "24-0169", "Centro": "24-0152", "Country": "24-0151", "Atemajac": "24-0146", "Oblatos": "24-1121", "Santa Margarita": "24-0399", "Loma Dorada": "24-1122", "Águilas": "ML9830 155", "Santa Anita": "24-0395"}
-equipos_so2 = {"Pintas": "17-1764", "Miravalle": "23-1538", "Centro": "17-1762", "Oblatos": "17-1765", "Tlaquepaque": "17-1763"}
-equipos_pm10 = {"Pintas": "CM17461024", "Santa Fe": "DN16867", "Miravalle": "DN16862", "Centro": "DN17077", "Country": "G3448", "Atemajac": "", "Oblatos": "", "Santa Margarita": "EN12458", "Vallarta": "5014i203241211", "Loma Dorada": "5014i203171211", "Águilas": "EN12457", "Santa Anita": "EN12289", "Tlaquepaque": "CM18091003"}
-equipos_pm25 = {"Pintas": "5014i203251211", "Santa Fe": "DN17069", "Miravalle": "DN17070", "Centro": "DN16864", "Country": "N14028", "Atemajac": "", "Oblatos": "", "Santa Margarita": "", "Vallarta": "5014i203131210", "Loma Dorada": "", "Águilas": "EN12462", "Santa Anita": "EN12291", "Tlaquepaque": ""}
+# Inventario por estación tomado de la hoja «Estatus Mantenimiento» y de los movimientos registrados en la bitácora.
+# Cada estación tiene todos los equipos; si no hay N/S registrado se deja vacío y el técnico lo escribe en el formato.
+# Al instalar, retirar o mover un equipo entre estaciones hay que actualizar aquí su fila.
+ESTACIONES = ["Pintas", "Santa Fe", "Miravalle", "Centro", "Country", "Atemajac", "Oblatos", "Santa Margarita",
+              "Vallarta", "Loma Dorada", "Águilas", "Santa Anita", "Tlaquepaque"]
 
-ESTACIONES_TODAS = sorted(set().union(*[d.keys() for d in (equipos_o3, equipos_nox, equipos_co, equipos_so2, equipos_pm10, equipos_pm25)]))
+# Gases: estación -> (fabricante, modelo, N/S). Las estaciones que no aparecen usan el modelo genérico y N/S vacío.
+INVENTARIO_GASES = {
+    "Ozono (O3)": {e: ("ACOEM", "Serinus 10", ns) for e, ns in {
+        "Pintas": "24-0305", "Santa Fe": "24-0307", "Miravalle": "24-0302", "Centro": "23-1564", "Country": "23-2319",
+        "Atemajac": "24-0385", "Oblatos": "24-0766", "Santa Margarita": "24-0387", "Vallarta": "24-0388",
+        "Loma Dorada": "24-0941", "Águilas": "24-0768", "Santa Anita": "24-0333", "Tlaquepaque": "24-0948"}.items()},
+    "Óxidos de Nitrógeno (NOx)": {e: ("ACOEM", "Serinus 40", ns) for e, ns in {
+        "Pintas": "24-0179", "Santa Fe": "24-0579", "Miravalle": "24-0587", "Centro": "24-0595", "Country": "23-2360",
+        "Atemajac": "24-0705", "Oblatos": "24-0710", "Santa Margarita": "24-0570", "Vallarta": "24-0592",
+        "Loma Dorada": "24-0709", "Águilas": "24-0594", "Santa Anita": "24-0182", "Tlaquepaque": "24-0700"}.items()},
+    "Monóxido de Carbono (CO)": {
+        "Pintas": ("ACOEM", "Serinus 30", "24-1119"), "Santa Fe": ("ACOEM", "Serinus 30", "24-1120"),
+        "Miravalle": ("ACOEM", "Serinus 30", "24-0169"), "Centro": ("ACOEM", "Serinus 30", "24-0152"),
+        "Country": ("ACOEM", "Serinus 30", "24-0151"), "Atemajac": ("ACOEM", "Serinus 30", "24-0146"),
+        "Oblatos": ("ACOEM", "Serinus 30", "24-1121"), "Santa Margarita": ("ACOEM", "Serinus 30", "24-0399"),
+        "Vallarta": ("ECOTECH", "Serinus 30", "17-1767"),  # retirado a COM el 15/07/2026 para reparación
+        "Loma Dorada": ("ACOEM", "Serinus 30", "24-1122"), "Águilas": ("ACOEM", "ML9830", "155"),
+        "Santa Anita": ("ACOEM", "Serinus 30", "24-0395"),
+        "Tlaquepaque": ("ECOTECH", "", "12-1773")},  # retirado a COM el 29/07/2026
+    "Dióxido de Azufre (SO2)": {
+        "Pintas": ("ACOEM", "Serinus 50", "23-1538"),  # llegó de Miravalle el 22/10/2026
+        "Santa Fe": ("ECOTECH", "EC9850B", "12-1774"),  # retirado el 28/07/2026
+        "Miravalle": ("ECOTECH", "Serinus 50", "17-1764"),  # llegó de Pintas el 22/10/2026
+        "Centro": ("ECOTECH", "Serinus 50", "17-1762"), "Country": ("ECOTECH", "", "08-1578"),
+        "Oblatos": ("ECOTECH", "Serinus 50", "17-1765"),
+        "Vallarta": ("ECOTECH", "ML9850", "229"),  # retirado a COM el 15/07/2026
+        "Tlaquepaque": ("ECOTECH", "Serinus 50", "17-1763")},
+}
+# Partículas: estación -> (tipo de monitor, N/S)
+INVENTARIO_PM = {
+    "PM10": {"Pintas": ("PM Thermo", "CM17461024"), "Santa Fe": ("PM BAM", "DN16867"), "Miravalle": ("PM BAM", "DN16862"),
+             "Centro": ("PM BAM", "DN17077"), "Country": ("PM BAM", "G3448"),
+             "Atemajac": ("PM Thermo", ""),  # instalado el 11/11/2026, falta registrar su N/S
+             "Oblatos": ("PM Thermo", "5014i203271301"),  # instalado el 11/11/2026
+             "Santa Margarita": ("PM BAM", "EN12458"), "Vallarta": ("PM Thermo", "5014i203241211"),
+             "Loma Dorada": ("PM Thermo", "5014i203171211"), "Águilas": ("PM BAM", "EN12457"),
+             "Santa Anita": ("PM BAM", "EN12289"),
+             "Tlaquepaque": ("PM Thermo", "CM18091003")},  # en COM por mantenimiento desde el 02/12/2026
+    "PM2.5": {"Pintas": ("PM Thermo", "5014i203251211"), "Santa Fe": ("PM BAM", "DN17069"), "Miravalle": ("PM BAM", "DN17070"),
+              "Centro": ("PM BAM", "DN16864"), "Country": ("PM BAM", "N14028"),
+              "Atemajac": ("PM Thermo", "CM18091002"),  # reinstalado el 11/11/2026, verificar N/S
+              "Oblatos": ("PM Thermo", "CM18091001"),  # instalado el 11/11/2026
+              "Santa Margarita": ("PM BAM", "EN12282"),  # en COM desde el 16/07/2026
+              "Vallarta": ("PM Thermo", "5014i203131210"), "Loma Dorada": ("PM Thermo", ""),
+              "Águilas": ("PM BAM", "EN12462"), "Santa Anita": ("PM BAM", "EN12291"),
+              "Tlaquepaque": ("PM Thermo", "5014i203301301")},  # en COM desde el 29/07/2026
+}
+FAB_PM = {"PM BAM": ("Met One", "BAM 1020"), "PM Thermo": ("Thermo Fisher", "5014i")}
+
+def equipo_inventario(gas, pm, estacion):
+    """(fabricante, modelo, N/S, nota) del equipo registrado en la estación; N/S vacío si no hay registro."""
+    if gas in INVENTARIO_GASES:
+        fab, mod, ns = INVENTARIO_GASES[gas].get(estacion, ("", "", ""))
+        return fab, mod, ns, ""
+    tipo, ns = INVENTARIO_PM.get(pm, {}).get(estacion, (gas, ""))
+    fab, mod = FAB_PM.get(gas, ("", ""))
+    if tipo != gas and ns:  # p. ej. se elige BAM pero en la estación está registrado un Thermo
+        return fab, mod, "", (f"En el inventario esta estación tiene un {tipo.replace('PM ', '')} {pm} con N/S {ns}. "
+                              "Escribe el N/S del equipo que calibras.")
+    return fab, mod, ns, ""
+
+ESTACIONES_TODAS = sorted(ESTACIONES)
 ABREV_ESTACION = {
     "Pintas": "PIN", "Santa Fe": "SFE", "Miravalle": "MIR", "Centro": "CEN",
     "Country": "CTY", "Atemajac": "ATM", "Oblatos": "OBL", "Santa Margarita": "SGM",
@@ -902,21 +962,20 @@ flujo_ideal_vol = 0
 flujo_rango = None  # (mínimo, máximo) en cc/min cuando el criterio es un rango y no ± % del ideal
 
 if gas_sel == "Ozono (O3)": 
-    equipos_act = equipos_o3; modelo_analizador = "Serinus 10"
+    modelo_analizador = "Serinus 10"
     flujo_ideal_vol = 500; flujo_tol = 0.025; cero_tol = 0.003; puntos_multipunto = [0.400, 0.300, 0.200, 0.100, 0.0]; span_gen_default = 0.400
 elif gas_sel == "Óxidos de Nitrógeno (NOx)": 
-    equipos_act = equipos_nox; modelo_analizador = "Serinus 40"
+    modelo_analizador = "Serinus 40"
     # Serinus 40: el flujo volumétrico debe quedar entre 600 y 700 cc/min (criterio SIMAJ)
     flujo_ideal_vol = 615; flujo_rango = (600.0, 700.0); flujo_tol = 0.05; cero_tol = 0.003; puntos_multipunto = [0.400, 0.300, 0.200, 0.100, 0.0]; span_gen_default = 0.400
 elif gas_sel == "Monóxido de Carbono (CO)": 
-    equipos_act = equipos_co; modelo_analizador = "Serinus 30"
+    modelo_analizador = "Serinus 30"
     flujo_ideal_vol = 1000; flujo_tol = 0.025; cero_tol = 0.5; puntos_multipunto = [40.0, 30.0, 20.0, 10.0, 0.0]; span_gen_default = 40.0
 elif gas_sel == "Dióxido de Azufre (SO2)": 
-    equipos_act = equipos_so2; modelo_analizador = "Serinus 50"
+    modelo_analizador = "Serinus 50"
     flujo_ideal_vol = 700; 
     flujo_tol = 0.025; cero_tol = 0.003; puntos_multipunto = [0.400, 0.300, 0.200, 0.100, 0.0]; span_gen_default = 0.400
 elif es_bam or es_thermo:
-    equipos_act = equipos_pm10 if pm_tipo == "PM10" else equipos_pm25
     modelo_analizador = "BAM 1020" if es_bam else "5014i"
 
 # Valores por defecto para mantenimiento externo
@@ -1402,30 +1461,33 @@ with st.expander("🛠 DATOS DEL ANALIZADOR Y CONDICIONES AMBIENTALES", expanded
             num_serie_val = st.text_input("N/S del equipo *", key="dx_ns", placeholder="Ej. 23-1564 o 5014i203241211").strip()
             kv(S_DAT, "N/S del equipo", num_serie_val)
             kv(S_DAT, "Ubicación actual del equipo", st.text_input("Ubicación actual del equipo", key="dx_ubic", placeholder="Ej. Laboratorio SIMAJ"))
-            todas_estaciones = sorted(set().union(*[d.keys() for d in (equipos_o3, equipos_nox, equipos_co, equipos_so2, equipos_pm10, equipos_pm25)]))
-            kv(S_DAT, "Estación de procedencia", st.selectbox("Estación de procedencia (si aplica)", ["No aplica"] + todas_estaciones, key="dx_est_origen"))
+            kv(S_DAT, "Estación de procedencia", st.selectbox("Estación de procedencia (si aplica)", ["No aplica"] + ESTACIONES_TODAS, key="dx_est_origen"))
         else:
-            estaciones = ["Selecciona una opción..."] + list(equipos_act.keys())
+            estaciones = ["Selecciona una opción..."] + ESTACIONES
             if st.session_state.get("k_est") not in estaciones:  # p. ej. al cambiar a un equipo que no existe en esa estación
                 st.session_state["k_est"] = estaciones[0]
             estacion_sel = kv(S_DAT, "Estación:", st.selectbox("Estación:", estaciones, key="k_est"))
         
-        fab_final = "ACOEM" if es_gas else ("Met One" if es_bam else "Thermo Fisher")
-        mod_final = modelo_analizador
-        if gas_sel == "Monóxido de Carbono (CO)" and estacion_sel == "Águilas": mod_final = "ML9830"
-        elif gas_sel == "Dióxido de Azufre (SO2)" and estacion_sel in ["Pintas", "Centro", "Oblatos", "Tlaquepaque"]: fab_final = "ECOTECH"
-            
+        inv_fab, inv_mod, inv_ns, inv_nota = ("", "", "", "") if es_diagnostico else equipo_inventario(gas_sel, pm_tipo, estacion_sel)
+        fab_final = inv_fab or ("ACOEM" if es_gas else ("Met One" if es_bam else "Thermo Fisher"))
+        mod_final = inv_mod or modelo_analizador
+
         fab_capturado = st.text_input("Fabricante", value=fab_final)
         kv(S_DAT, "Fabricante", fab_capturado)
-        
+
         mod_capturado = st.text_input("Modelo", value=mod_final)
         kv(S_DAT, "Modelo", mod_capturado)
-        
+
         if not es_diagnostico:
-            num_serie_val = equipos_act.get(estacion_sel, "")
-            ns_capturado = st.text_input("N/S (Automático)", value=num_serie_val, disabled=True)
-            kv(S_DAT, "N/S (Automático)", ns_capturado)
-        
+            # el N/S viene del inventario de la estación pero se puede corregir (equipos que se mueven entre estaciones)
+            num_serie_val = st.text_input("N/S del equipo", value=inv_ns, key=f"eq_ns_{gas_sel}_{pm_tipo}_{estacion_sel}",
+                                          placeholder="Sin N/S registrado: escríbelo",
+                                          help="Se llena con el inventario de la estación. Corrígelo si el equipo instalado es otro.").strip()
+            if inv_nota: st.caption(f"ℹ️ {inv_nota}")
+            elif not inv_ns and estacion_sel != "Selecciona una opción...": st.caption("ℹ️ No hay N/S registrado para este equipo en la estación.")
+            elif num_serie_val and num_serie_val != inv_ns: st.caption(f"ℹ️ En el inventario está registrado el N/S {inv_ns}.")
+            kv(S_DAT, "N/S", num_serie_val)
+
         presion_amb = kv(S_DAT, "Presión ambiental ÚNICA (Torr)", st.number_input("Presión ambiental ÚNICA (Torr)", format="%.4f", value=634.0, key="presion_unica"))
         aviso_rango(presion_amb, 600, 680, "Presión ambiental", "Torr")
         
@@ -1438,7 +1500,7 @@ with st.expander("🛠 DATOS DEL ANALIZADOR Y CONDICIONES AMBIENTALES", expanded
         datos_resumen["Gas Calibrado"] = gas_sel if es_gas else f"{gas_sel} ({pm_tipo})"
         
         if gas_sel == "Dióxido de Azufre (SO2)":
-            marca_check = fab_capturado.upper()
+            marca_check = f"{fab_capturado} {mod_capturado}".upper()  # el ML9850 se reconoce por el modelo
             if "ML" in marca_check: flujo_ideal_vol = 500
             elif "ECOTECH" in marca_check: flujo_ideal_vol = 700
             elif "ACOEM" in marca_check: flujo_ideal_vol = 750
